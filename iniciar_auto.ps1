@@ -19,33 +19,42 @@ if (-not $syncRunning) {
     Start-Process -FilePath "cmd.exe" -ArgumentList "/c node sync-onedrive.mjs --watch" -WorkingDirectory $projectDir -WindowStyle Hidden
 }
 
-# 2. Inicia o Tunnel Cloudflare se nao estiver rodando
+# 2. Inicia o Tunnel Cloudflare se nao estiver rodando (com retentativa se o Wi-Fi ainda estiver conectando)
 $cfLog = "$env:TEMP\cf.log"
+$link = ""
 $cfProc = Get-Process -Name "cloudflared" -ErrorAction SilentlyContinue
 
 if (-not $cfProc) {
-    if (Test-Path $cfLog) { Remove-Item $cfLog -Force -ErrorAction SilentlyContinue }
-    Start-Process -FilePath "cmd.exe" -ArgumentList "/c npx --yes cloudflared tunnel --protocol http2 --url http://localhost:5173 2> `"$cfLog`"" -WorkingDirectory $projectDir -WindowStyle Hidden
-}
+    for ($attempt = 1; $attempt -le 4; $attempt++) {
+        if (Test-Path $cfLog) { Remove-Item $cfLog -Force -ErrorAction SilentlyContinue }
+        Start-Process -FilePath "cmd.exe" -ArgumentList "/c npx --yes cloudflared tunnel --protocol http2 --url http://127.0.0.1:5173 2> `"$cfLog`"" -WorkingDirectory $projectDir -WindowStyle Hidden
 
-# 3. Aguarda o link ser gerado e extrai
-$link = ""
-for ($i = 0; $i -lt 25; $i++) {
-    Start-Sleep -Seconds 2
-    if (Test-Path $cfLog) {
-        $found = Get-Content $cfLog -ErrorAction SilentlyContinue | Select-String "https://.*trycloudflare.com"
-        if ($found) {
-            $link = ($found.Line -replace ".*(https://[a-zA-Z0-9\-\.]+\.trycloudflare\.com).*", '$1').Trim()
-            if ($link -match "^https://") { break }
+        for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Seconds 2
+            if (Test-Path $cfLog) {
+                $rawLog = Get-Content $cfLog -Raw -ErrorAction SilentlyContinue
+                if ($rawLog) {
+                    $m = [regex]::Match($rawLog, 'https://(?!api\.)[a-z0-9\-]+\.trycloudflare\.com')
+                    if ($m.Success) {
+                        $link = $m.Value.Trim()
+                        break
+                    }
+                }
+            }
         }
+
+        if ($link) { break }
+        # Se falhou (ex: DNS ainda subindo no boot), limpa e tenta novamente em 8s
+        Get-Process -Name "cloudflared" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 8
     }
 }
 
-# Se ja tinha link no server_url.json e cloudflared continua ativo
+# Se ja tinha link valido no server_url.json e cloudflared continua ativo
 if (-not $link -and (Test-Path "$projectDir\server_url.json")) {
     try {
         $existing = Get-Content "$projectDir\server_url.json" -Raw | ConvertFrom-Json
-        if ($existing.url) { $link = $existing.url }
+        if ($existing.url -and $existing.url -notmatch 'api\.trycloudflare\.com') { $link = $existing.url }
     } catch {}
 }
 
