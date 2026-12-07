@@ -44,12 +44,14 @@ function getPrimaryOneDrivePath() {
 function readAllReports() {
   const dirs = getAllOneDrivePaths()
   for (const dir of dirs) {
-    const file = path.join(dir, 'relatorios_sesani.json')
-    if (fs.existsSync(file)) {
-      try {
-        const data = JSON.parse(fs.readFileSync(file, 'utf-8'))
-        if (Array.isArray(data) && data.length > 0) return data
-      } catch (e) {}
+    for (const filename of ['relatorios_sesani.json', 'relatorios_sesani.backup.json']) {
+      const file = path.join(dir, filename)
+      if (fs.existsSync(file)) {
+        try {
+          const data = JSON.parse(fs.readFileSync(file, 'utf-8'))
+          if (Array.isArray(data) && data.length > 0) return data
+        } catch (e) {}
+      }
     }
   }
   return []
@@ -57,10 +59,13 @@ function readAllReports() {
 
 function writeAllReports(reports) {
   const dirs = getAllOneDrivePaths()
+  const json = JSON.stringify(reports, null, 2)
   dirs.forEach(dir => {
     try {
       const file = path.join(dir, 'relatorios_sesani.json')
-      fs.writeFileSync(file, JSON.stringify(reports, null, 2), 'utf-8')
+      const backup = path.join(dir, 'relatorios_sesani.backup.json')
+      fs.writeFileSync(file, json, 'utf-8')
+      try { fs.writeFileSync(backup, json, 'utf-8') } catch (_) {}
     } catch (e) {
       console.warn(`Erro ao salvar relatorios_sesani em ${dir}:`, e)
     }
@@ -104,9 +109,50 @@ const server = http.createServer((req, res) => {
     return
   }
 
-  // 3. GET Reports (Retorna a lista completa de relatórios com fotos e histórico)
+  // 3. GET Reports (Retorna lista completa ou filtrada por AISAN com fotos e histórico)
   if (url.pathname === '/api/reports' && req.method === 'GET') {
-    const reports = readAllReports()
+    const aisanFilter = (url.searchParams.get('aisan') || '').trim()
+    let reports = readAllReports()
+
+    if (aisanFilter) {
+      const safeName = aisanFilter.replace(/[^a-zA-Z0-9_\-\u00C0-\u017F]/g, '_')
+      const dirs = getAllOneDrivePaths()
+      let individualReports = []
+      for (const dir of dirs) {
+        const indFile = path.join(dir, `atividades_${safeName}.json`)
+        if (fs.existsSync(indFile)) {
+          try {
+            const data = JSON.parse(fs.readFileSync(indFile, 'utf-8'))
+            if (Array.isArray(data) && data.length > 0) {
+              individualReports = data
+              break
+            }
+          } catch (_) {}
+        }
+      }
+
+      const lowerFilter = aisanFilter.toLowerCase()
+      const filteredMaster = reports.filter(r => {
+        const name = (r.aisanNome || '').toLowerCase().trim()
+        return name === lowerFilter || name.includes(lowerFilter) || lowerFilter.includes(name)
+      })
+
+      const map = new Map()
+      individualReports.forEach(r => map.set(Number(r.id), r))
+      filteredMaster.forEach(r => {
+        const id = Number(r.id)
+        const prev = map.get(id)
+        if (!prev) {
+          map.set(id, r)
+        } else {
+          const prevFotos = Array.isArray(prev.fotos) ? prev.fotos : []
+          const curFotos = Array.isArray(r.fotos) ? r.fotos : []
+          map.set(id, { ...prev, ...r, fotos: curFotos.length >= prevFotos.length ? curFotos : prevFotos })
+        }
+      })
+      reports = Array.from(map.values()).sort((a, b) => (Number(b.id) || 0) - (Number(a.id) || 0))
+    }
+
     res.setHeader('Content-Type', 'application/json')
     res.end(JSON.stringify(reports))
     return
@@ -161,10 +207,12 @@ const server = http.createServer((req, res) => {
           })
         }
 
-        // Atualiza relatorios_sesani.json
-        const existingIdx = reports.findIndex(r => r.id === reportItem.id)
+        // Atualiza relatorios_sesani.json preservando fotos já salvas se vierem vazias
+        const existingIdx = reports.findIndex(r => Number(r.id) === Number(reportItem.id))
         if (existingIdx >= 0) {
-          reports[existingIdx] = { ...reports[existingIdx], ...reportItem }
+          const prevFotos = Array.isArray(reports[existingIdx].fotos) ? reports[existingIdx].fotos : []
+          const nextFotos = reportItem.fotos.length >= prevFotos.length ? reportItem.fotos : prevFotos
+          reports[existingIdx] = { ...reports[existingIdx], ...reportItem, fotos: nextFotos }
         } else {
           reports.unshift(reportItem)
         }
@@ -291,7 +339,21 @@ const server = http.createServer((req, res) => {
 
   // 7. Save PDF
   if (url.pathname === '/api/onedrive/pdf' && req.method === 'POST') {
-    const fileName = req.headers['x-filename'] || `Relatorio_${Date.now()}.pdf`
+    const user = url.searchParams.get('user')
+    const aldeia = (url.searchParams.get('aldeia') || '').replace(/[^a-zA-Z0-9_\-\u00C0-\u017F]/g, '_')
+    const reportId = url.searchParams.get('reportId') || Date.now()
+    const today = new Date().toISOString().split('T')[0]
+    let fileName = req.headers['x-filename']
+    if (!fileName) {
+      if (user) {
+        const safeUser = user.replace(/[^a-zA-Z0-9_\-\u00C0-\u017F]/g, '_')
+        fileName = aldeia
+          ? `Relatorio_Oficial_${safeUser}_${aldeia}_${today}_${reportId}.pdf`
+          : `Relatorio_Oficial_${safeUser}_${today}_${reportId}.pdf`
+      } else {
+        fileName = `Relatorio_${Date.now()}.pdf`
+      }
+    }
     const chunks = []
     req.on('data', chunk => chunks.push(chunk))
     req.on('end', () => {

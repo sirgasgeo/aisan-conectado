@@ -1,4 +1,4 @@
-# Iniciar AISAN Conectado no Windows - Modo Definitivo e Permanente
+﻿# Iniciar AISAN Conectado no Windows - Modo Definitivo e Permanente
 $projectDir = "C:\Users\CRIS SESANI\.gemini\antigravity\scratch\aisan-tracker-next"
 $desktop = [System.Environment]::GetFolderPath('Desktop')
 Set-Location $projectDir
@@ -6,11 +6,17 @@ Set-Location $projectDir
 # Garante PATH com Node, NPM, Git e GitHub CLI
 $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
 
-# 1. Inicia o Vite se a porta 5173 nao estiver aberta
+# 1. Inicia o servidor local (OneDrive Bridge) se a porta 5173 nao estiver aberta
 $isPortListening = (Get-NetTCPConnection -LocalPort 5173 -State Listen -ErrorAction SilentlyContinue)
 if (-not $isPortListening) {
     Start-Process -FilePath "cmd.exe" -ArgumentList "/c node server.js" -WorkingDirectory $projectDir -WindowStyle Hidden
     Start-Sleep -Seconds 4
+}
+
+# 1b. Inicia o sincronizador continuo Supabase -> OneDrive (baixa todas as fotos e arquivos enviados com PC desligado)
+$syncRunning = Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match "sync-onedrive\.mjs" }
+if (-not $syncRunning) {
+    Start-Process -FilePath "cmd.exe" -ArgumentList "/c node sync-onedrive.mjs --watch" -WorkingDirectory $projectDir -WindowStyle Hidden
 }
 
 # 2. Inicia o Tunnel Cloudflare se nao estiver rodando

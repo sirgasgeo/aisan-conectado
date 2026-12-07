@@ -181,8 +181,15 @@ function aisanBackendPlugin() {
                 confirmadoEm: null
               }
 
-              // Salva na lista central do SESANI em todos os OneDrives
-              reports.unshift(reportItem)
+              // Salva na lista central do SESANI em todos os OneDrives (evita duplicatas e preserva fotos)
+              const existingIdx = reports.findIndex(r => Number(r.id) === Number(reportItem.id))
+              if (existingIdx >= 0) {
+                const prevFotos = Array.isArray(reports[existingIdx].fotos) ? reports[existingIdx].fotos : []
+                const nextFotos = reportItem.fotos.length >= prevFotos.length ? reportItem.fotos : prevFotos
+                reports[existingIdx] = { ...reports[existingIdx], ...reportItem, fotos: nextFotos }
+              } else {
+                reports.unshift(reportItem)
+              }
               writeAllReports(reports)
 
               // Salva também no arquivo individual do AISAN em todos os OneDrives
@@ -196,7 +203,14 @@ function aisanBackendPlugin() {
                     try { individualData = JSON.parse(fs.readFileSync(individualFile, 'utf-8')) } catch (_) {}
                   }
                   if (!Array.isArray(individualData)) individualData = []
-                  individualData.unshift(reportItem)
+                  const indIdx = individualData.findIndex(r => Number(r.id) === Number(reportItem.id))
+                  if (indIdx >= 0) {
+                    const prevIndFotos = Array.isArray(individualData[indIdx].fotos) ? individualData[indIdx].fotos : []
+                    const nextIndFotos = reportItem.fotos.length >= prevIndFotos.length ? reportItem.fotos : prevIndFotos
+                    individualData[indIdx] = { ...individualData[indIdx], ...reportItem, fotos: nextIndFotos }
+                  } else {
+                    individualData.unshift(reportItem)
+                  }
                   fs.writeFileSync(individualFile, JSON.stringify(individualData, null, 2), 'utf-8')
                 } catch (e) {
                   console.warn(`Erro ao salvar arquivo individual em ${dir}:`, e)

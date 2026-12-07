@@ -1,9 +1,68 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import jsPDF from 'jspdf'
 import autoTable from 'jspdf-autotable'
 import { getSupabaseClient, getSupabaseCredentials } from './lib/supabase'
 import { apiFetch, getApiBaseUrl, checkServerHealth } from './lib/api'
+import {
+  getLocalReportsSafe,
+  getAllIndexedReports,
+  saveReportsToIndexedDB,
+  deleteReportFromIndexedDB,
+  persistReportsEverywhere
+} from './lib/db'
 import './App.css'
+
+const REPORT_META_COLS = 'id, aisan_nome, polo_base, aldeia, data, tipo, descricao, status, timestamp, confirmado_por, confirmado_em'
+
+function mapSupabaseRow(r) {
+  return {
+    id: Number(r.id),
+    aisanNome: r.aisan_nome || 'Não informado',
+    poloBase: r.polo_base || 'DSEI Kaiapó',
+    aldeia: r.aldeia || 'Não informada',
+    data: r.data || '',
+    tipo: r.tipo || 'Água',
+    descricao: r.descricao || '',
+    ...(Array.isArray(r.fotos) ? { fotos: r.fotos, fotosLoaded: true } : {}),
+    status: r.status || 'recebido',
+    timestamp: r.timestamp,
+    confirmadoPor: r.confirmado_por || null,
+    confirmadoEm: r.confirmado_em || null,
+    savedOnServer: true
+  }
+}
+
+function mergeReportsPreservingPhotos(lists) {
+  const map = new Map()
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue
+    for (const item of list) {
+      if (!item || item.id == null) continue
+      const id = Number(item.id)
+      const prev = map.get(id)
+      if (!prev) {
+        map.set(id, {
+          ...item,
+          id,
+          fotos: Array.isArray(item.fotos) ? item.fotos : []
+        })
+      } else {
+        const prevFotos = Array.isArray(prev.fotos) ? prev.fotos : []
+        const itemFotos = Array.isArray(item.fotos) ? item.fotos : []
+        const bestFotos = itemFotos.length >= prevFotos.length ? itemFotos : prevFotos
+        map.set(id, {
+          ...prev,
+          ...item,
+          id,
+          fotos: bestFotos,
+          fotosLoaded: Boolean(prev.fotosLoaded || item.fotosLoaded || bestFotos.length > 0),
+          savedOnServer: Boolean(prev.savedOnServer || item.savedOnServer)
+        })
+      }
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => (Number(b.id) || 0) - (Number(a.id) || 0))
+}
 
 const POLOS_KAIAPO = [
   'Polo Base Peixoto de Azevedo',
@@ -59,20 +118,119 @@ function App() {
   // Status de conexão com o computador central (OneDrive)
   const [isServerOnline, setIsServerOnline] = useState(false)
   const [isCheckingServer, setIsCheckingServer] = useState(false)
+  const [previewPhoto, setPreviewPhoto] = useState(null)
+  const hydratingRef = useRef(false)
 
-  // Sincronização automática de relatórios pendentes com a Nuvem 24h
+  // Baixa foto de dataURL via Blob (compatível com Android, iOS e Desktop)
+  const downloadPhoto = (dataUrl, filename = 'foto_aisan.jpg') => {
+    try {
+      const parts = dataUrl.split(',')
+      const mimeMatch = parts[0].match(/:(.*?);/)
+      const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg'
+      const bstr = atob(parts[1])
+      let n = bstr.length
+      const u8arr = new Uint8Array(n)
+      while (n--) u8arr[n] = bstr.charCodeAt(n)
+      const blob = new Blob([u8arr], { type: mime })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = filename
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      setTimeout(() => URL.revokeObjectURL(url), 5000)
+    } catch (_) {
+      const a = document.createElement('a')
+      a.href = dataUrl
+      a.download = filename
+      a.click()
+    }
+  }
+
+  // Busca as fotos de um único relatório específico (evita timeout em massa no Supabase)
+  const fetchSingleReportPhotos = useCallback(async (reportId) => {
+    const client = getSupabaseClient()
+    if (!client) return null
+    try {
+      const { data, error } = await client
+        .from('relatorios')
+        .select('id, fotos')
+        .eq('id', Number(reportId))
+        .single()
+      if (!error && data && Array.isArray(data.fotos)) {
+        return data.fotos
+      }
+    } catch (e) {
+      console.warn(`Erro ao carregar fotos do relatório ${reportId}:`, e)
+    }
+    return null
+  }, [])
+
+  // Carrega fotos em segundo plano um relatório por vez (mais recentes primeiro)
+  const hydrateMissingPhotos = useCallback(async (reports, updateStateFn) => {
+    if (hydratingRef.current || !Array.isArray(reports) || reports.length === 0) return
+    const client = getSupabaseClient()
+    if (!client) return
+
+    const targets = reports.filter(r => (!Array.isArray(r.fotos) || r.fotos.length === 0) && !r.fotosLoaded)
+    if (targets.length === 0) return
+
+    hydratingRef.current = true
+    try {
+      const concurrency = 2
+      let index = 0
+
+      const worker = async () => {
+        while (index < targets.length) {
+          const item = targets[index++]
+          const fotos = await fetchSingleReportPhotos(item.id)
+          if (fotos !== null) {
+            const hydratedItem = { ...item, fotos, fotosLoaded: true }
+            await saveReportsToIndexedDB([hydratedItem])
+            updateStateFn(prev => {
+              const next = prev.map(r => Number(r.id) === Number(item.id) ? { ...r, fotos: fotos.length > 0 ? fotos : (r.fotos || []), fotosLoaded: true } : r)
+              return next
+            })
+            setSelectedReport(prev => (prev && Number(prev.id) === Number(item.id)) ? { ...prev, fotos: fotos.length > 0 ? fotos : (prev.fotos || []), fotosLoaded: true } : prev)
+          }
+        }
+      }
+
+      await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, worker))
+    } finally {
+      hydratingRef.current = false
+    }
+  }, [fetchSingleReportPhotos])
+
+  // Garante que o relatório tenha suas fotos carregadas antes de abrir detalhes ou gerar PDF
+  const ensureReportPhotos = useCallback(async (report) => {
+    if (!report) return report
+    if (Array.isArray(report.fotos) && report.fotos.length > 0) return report
+
+    const fotos = await fetchSingleReportPhotos(report.id)
+    if (Array.isArray(fotos) && fotos.length > 0) {
+      const updated = { ...report, fotos, fotosLoaded: true }
+      await saveReportsToIndexedDB([updated])
+      setAllReports(prev => prev.map(r => Number(r.id) === Number(report.id) ? updated : r))
+      setMeusRelatorios(prev => prev.map(r => Number(r.id) === Number(report.id) ? updated : r))
+      return updated
+    }
+    return report
+  }, [fetchSingleReportPhotos])
+
+  // Sincronização automática de relatórios pendentes com a Nuvem 24h + OneDrive (com fotos preservadas no IndexedDB)
   const syncPendingReports = useCallback(async () => {
     try {
-      const saved = localStorage.getItem('aisan_meus_relatorios')
-      if (!saved) return
-      const list = JSON.parse(saved)
-      if (!Array.isArray(list)) return
+      const list = await getLocalReportsSafe()
+      if (!Array.isArray(list) || list.length === 0) return
 
       let hasUpdates = false
       const client = getSupabaseClient()
 
       for (let i = 0; i < list.length; i++) {
         if (list[i].savedOnServer === false) {
+          let syncedCloud = false
           if (client) {
             try {
               const { error } = await client.from('relatorios').upsert([{
@@ -83,18 +241,17 @@ function App() {
                 data: list[i].data || '',
                 tipo: list[i].tipo || '',
                 descricao: list[i].descricao || '',
-                fotos: list[i].fotos || [],
+                fotos: Array.isArray(list[i].fotos) ? list[i].fotos : [],
                 status: list[i].status || 'recebido',
                 timestamp: typeof list[i].timestamp === 'number' ? list[i].timestamp : (Date.parse(list[i].timestamp) || Date.now())
               }], { onConflict: 'id' })
               if (!error) {
-                list[i].savedOnServer = true
-                hasUpdates = true
-                continue
+                syncedCloud = true
               }
             } catch (_) {}
           }
 
+          let syncedOneDrive = false
           try {
             const res = await apiFetch('/api/reports', {
               method: 'POST',
@@ -102,16 +259,20 @@ function App() {
               body: JSON.stringify(list[i])
             })
             if (res.ok) {
-              list[i].savedOnServer = true
-              hasUpdates = true
+              syncedOneDrive = true
             }
           } catch (_) {}
+
+          if (syncedCloud || syncedOneDrive) {
+            list[i].savedOnServer = true
+            hasUpdates = true
+          }
         }
       }
 
       if (hasUpdates) {
         setMeusRelatorios([...list])
-        localStorage.setItem('aisan_meus_relatorios', JSON.stringify(list))
+        await persistReportsEverywhere(list, true)
       }
     } catch (e) {
       console.warn('Erro ao sincronizar relatórios pendentes:', e)
@@ -120,22 +281,17 @@ function App() {
 
   const [isLoadingHistory, setIsLoadingHistory] = useState(false)
 
-  // Sincroniza e restaura o histórico do AISAN com a Central (OneDrive + Supabase)
+  // Sincroniza e restaura o histórico do AISAN com a Central (OneDrive + Supabase, sem timeout)
   const syncMeusRelatoriosComCentral = useCallback(async (forced = false) => {
     let nome = (formData.aisanNome || localStorage.getItem('aisan_nome_salvo') || '').trim()
 
     // Se não tiver nome salvo, tenta recuperar do histórico local pré-existente
     if (!nome) {
-      const saved = localStorage.getItem('aisan_meus_relatorios')
-      if (saved) {
-        try {
-          const parsed = JSON.parse(saved)
-          if (Array.isArray(parsed) && parsed.length > 0 && parsed[0].aisanNome) {
-            nome = parsed[0].aisanNome.trim()
-            setFormData(prev => ({ ...prev, aisanNome: nome }))
-            localStorage.setItem('aisan_nome_salvo', nome)
-          }
-        } catch (_) {}
+      const localList = await getLocalReportsSafe()
+      if (localList.length > 0 && localList[0].aisanNome) {
+        nome = localList[0].aisanNome.trim()
+        setFormData(prev => ({ ...prev, aisanNome: nome }))
+        try { localStorage.setItem('aisan_nome_salvo', nome) } catch (_) {}
       }
     }
 
@@ -145,7 +301,7 @@ function App() {
       if (inputNome && inputNome.trim()) {
         nome = inputNome.trim()
         setFormData(prev => ({ ...prev, aisanNome: nome }))
-        localStorage.setItem('aisan_nome_salvo', nome)
+        try { localStorage.setItem('aisan_nome_salvo', nome) } catch (_) {}
       } else {
         return
       }
@@ -154,35 +310,22 @@ function App() {
     if (!nome) return
 
     setIsLoadingHistory(true)
-    let fetchedReports = []
+    const cachedLocal = await getLocalReportsSafe()
+    let supabaseMeta = []
+    let centralReports = []
 
     try {
-      // 1. Tenta buscar no Supabase se configurado (Nuvem 24h)
+      // 1. Busca metadados no Supabase (rápido e sem timeout mesmo com dezenas de fotos)
       const client = getSupabaseClient()
       if (client) {
         try {
           const { data, error } = await client
             .from('relatorios')
-            .select('*')
+            .select(REPORT_META_COLS)
             .ilike('aisan_nome', `%${nome}%`)
             .order('id', { ascending: false })
-          if (!error && Array.isArray(data) && data.length > 0) {
-            const mapped = data.map(r => ({
-              id: Number(r.id),
-              aisanNome: r.aisan_nome,
-              poloBase: r.polo_base,
-              aldeia: r.aldeia,
-              data: r.data,
-              tipo: r.tipo,
-              descricao: r.descricao,
-              fotos: r.fotos || [],
-              status: r.status || 'recebido',
-              timestamp: r.timestamp,
-              confirmadoPor: r.confirmado_por,
-              confirmadoEm: r.confirmado_em,
-              savedOnServer: true
-            }))
-            fetchedReports = fetchedReports.concat(mapped)
+          if (!error && Array.isArray(data)) {
+            supabaseMeta = data.map(mapSupabaseRow)
           }
         } catch (e) {
           console.warn('Erro ao consultar Supabase para histórico:', e)
@@ -191,46 +334,43 @@ function App() {
 
       // 2. Busca na Central SESANI (OneDrive) via API local ou túnel Cloudflare
       try {
-        const res = await apiFetch(`/api/reports?aisan=${encodeURIComponent(nome)}`)
+        const res = await apiFetch(`/api/reports?aisan=${encodeURIComponent(nome)}`, {
+          signal: AbortSignal.timeout(6000)
+        })
         if (res.ok) {
           const serverReports = await res.json()
-          if (Array.isArray(serverReports) && serverReports.length > 0) {
-            const mapped = serverReports.map(r => ({ ...r, savedOnServer: true }))
-            fetchedReports = fetchedReports.concat(mapped)
+          if (Array.isArray(serverReports)) {
+            centralReports = serverReports.map(r => ({
+              ...r,
+              id: Number(r.id),
+              savedOnServer: true,
+              fotosLoaded: Array.isArray(r.fotos) && r.fotos.length > 0
+            }))
           }
         }
       } catch (e) {
         console.warn('Erro ao consultar API Central para histórico:', e)
       }
 
-      // Mescla relatórios obtidos com os relatórios locais sem duplicidade
-      if (fetchedReports.length > 0) {
-        setMeusRelatorios(prev => {
-          const map = new Map()
-          fetchedReports.forEach(r => map.set(r.id, r))
-          prev.forEach(r => {
-            if (!map.has(r.id)) {
-              map.set(r.id, r)
-            } else {
-              const serverVersion = map.get(r.id)
-              map.set(r.id, { ...r, ...serverVersion, savedOnServer: true })
-            }
-          })
-          const merged = Array.from(map.values()).sort((a, b) => (b.id || 0) - (a.id || 0))
-          try {
-            localStorage.setItem('aisan_meus_relatorios', JSON.stringify(merged))
-          } catch (_) {
-            // Em aparelhos com limite restrito de quota de localStorage (5MB)
-            try {
-              const compact = merged.map(r => ({ ...r, fotos: (r.fotos || []).slice(0, 1) }))
-              localStorage.setItem('aisan_meus_relatorios', JSON.stringify(compact))
-            } catch (_) {}
-          }
-          return merged
-        })
+      const lowerNome = nome.toLowerCase()
+      const relevantLocal = cachedLocal.filter(r =>
+        r.savedOnServer === false ||
+        !r.aisanNome ||
+        r.aisanNome.toLowerCase().includes(lowerNome) ||
+        lowerNome.includes(r.aisanNome.toLowerCase())
+      )
+
+      const merged = mergeReportsPreservingPhotos([relevantLocal, centralReports, supabaseMeta])
+
+      if (merged.length > 0) {
+        setMeusRelatorios(merged)
+        await persistReportsEverywhere(merged, true)
+
+        // Carrega fotos que ainda faltarem no cache local, um relatório por vez
+        hydrateMissingPhotos(merged, setMeusRelatorios)
 
         if (forced) {
-          alert(`✅ Histórico restaurado com sucesso!\n\nForam sincronizados ${fetchedReports.length} relatório(s) arquivados na Central para "${nome}".`)
+          alert(`✅ Histórico restaurado com sucesso!\n\nForam sincronizados ${merged.length} relatório(s) arquivados para "${nome}". As fotos estão sendo carregadas automaticamente.`)
         }
       } else if (forced) {
         alert(`Nenhum relatório anterior foi encontrado na Central para o nome "${nome}".`)
@@ -243,7 +383,7 @@ function App() {
     } finally {
       setIsLoadingHistory(false)
     }
-  }, [formData.aisanNome])
+  }, [formData.aisanNome, hydrateMissingPhotos])
 
   const verifyServerConnection = useCallback(async (showMessage = false) => {
     setIsCheckingServer(true)
@@ -278,28 +418,24 @@ function App() {
     return online
   }, [syncPendingReports, syncMeusRelatoriosComCentral])
 
-  // Carregar relatórios locais do AISAN e inicializar conexão com servidor central
+  // Carregar relatórios locais (IndexedDB + localStorage) e inicializar conexão
   useEffect(() => {
-    // Inicializa a descoberta dinâmica do servidor do Paulo no OneDrive
     getApiBaseUrl()
     verifyServerConnection()
 
-    // Verificações rápidas no início para conectar na hora
     const t1 = setTimeout(() => verifyServerConnection(), 2000)
     const t2 = setTimeout(() => verifyServerConnection(), 5000)
-
     const interval = setInterval(() => {
       verifyServerConnection()
     }, 15000)
 
-    try {
-      const saved = localStorage.getItem('aisan_meus_relatorios')
-      if (saved) {
-        setMeusRelatorios(JSON.parse(saved))
+    getLocalReportsSafe().then(saved => {
+      if (saved && saved.length > 0) {
+        setMeusRelatorios(saved)
       }
-    } catch (e) {
+    }).catch(e => {
       console.warn('Erro ao carregar relatórios locais:', e)
-    }
+    })
 
     return () => {
       clearTimeout(t1)
@@ -308,59 +444,67 @@ function App() {
     }
   }, [verifyServerConnection])
 
-  // Carregar relatórios do SESANI
+  // Carregar relatórios do SESANI (Metadados instantâneos + Fotos sem timeout + Merge OneDrive)
   const loadSesaniReports = useCallback(async () => {
     setLoadingReports(true)
 
-    // 1. Tenta carregar do Supabase (Nuvem 24h)
+    const cachedLocal = await getAllIndexedReports()
+    if (cachedLocal.length > 0) {
+      setAllReports(prev => prev.length > 0 ? prev : cachedLocal)
+    }
+
+    let supabaseMeta = []
+    let oneDriveReports = []
+
+    // 1. Metadados do Supabase (consulta leve sem blob de fotos -> nunca dá timeout 57014)
     const client = getSupabaseClient()
     if (client) {
       try {
         const { data, error } = await client
           .from('relatorios')
-          .select('*')
+          .select(REPORT_META_COLS)
           .order('id', { ascending: false })
         if (!error && Array.isArray(data)) {
-          const mapped = data.map(r => ({
-            id: Number(r.id),
-            aisanNome: r.aisan_nome,
-            poloBase: r.polo_base,
-            aldeia: r.aldeia,
-            data: r.data,
-            tipo: r.tipo,
-            descricao: r.descricao,
-            fotos: r.fotos || [],
-            status: r.status || 'recebido',
-            timestamp: r.timestamp,
-            confirmadoPor: r.confirmado_por,
-            confirmadoEm: r.confirmado_em
-          }))
-          setAllReports(mapped)
-          setLoadingReports(false)
-          return
+          supabaseMeta = data.map(mapSupabaseRow)
+        } else if (error) {
+          console.warn('Erro ao listar metadados no Supabase:', error.message)
         }
       } catch (e) {
         console.warn('Erro ao consultar Supabase:', e)
       }
     }
 
-    // 2. Fallback para backend local / OneDrive
+    // 2. Busca também no OneDrive / servidor local (traz relatórios antigos + fotos em cache local)
     try {
-      const res = await apiFetch('/api/reports')
+      const res = await apiFetch('/api/reports', {
+        signal: AbortSignal.timeout(5000)
+      })
       if (res.ok) {
         const data = await res.json()
-        setAllReports(Array.isArray(data) ? data : [])
-      } else {
-        const local = localStorage.getItem('aisan_meus_relatorios')
-        setAllReports(local ? JSON.parse(local) : [])
+        if (Array.isArray(data)) {
+          oneDriveReports = data.map(r => ({
+            ...r,
+            id: Number(r.id),
+            savedOnServer: true,
+            fotosLoaded: Array.isArray(r.fotos) && r.fotos.length > 0
+          }))
+        }
       }
-    } catch (err) {
-      const local = localStorage.getItem('aisan_meus_relatorios')
-      setAllReports(local ? JSON.parse(local) : [])
-    } finally {
+    } catch (_) {}
+
+    const merged = mergeReportsPreservingPhotos([cachedLocal, oneDriveReports, supabaseMeta])
+    if (merged.length > 0) {
+      setAllReports(merged)
+      await saveReportsToIndexedDB(merged)
+      setLoadingReports(false)
+      // Hidrata fotos ausentes em segundo plano, um relatório por vez
+      hydrateMissingPhotos(merged, setAllReports)
+    } else {
+      const fallbackLocal = await getLocalReportsSafe()
+      setAllReports(fallbackLocal)
       setLoadingReports(false)
     }
-  }, [])
+  }, [hydrateMissingPhotos])
 
   useEffect(() => {
     if (isSesaniAuth && currentView === 'sesani') {
@@ -374,8 +518,8 @@ function App() {
     }
   }, [currentView, syncMeusRelatoriosComCentral])
 
-  // Função para comprimir fotos tiradas no celular (evita travar o envio e economiza memória)
-  const compressImageFile = (file, maxWidth = 1280, quality = 0.75) => {
+  // Função para comprimir fotos tiradas no celular (equilíbrio ideal entre qualidade e envio rápido em áreas rurais)
+  const compressImageFile = (file, maxWidth = 1024, quality = 0.65) => {
     return new Promise((resolve) => {
       const reader = new FileReader()
       reader.onload = (e) => {
@@ -465,11 +609,11 @@ function App() {
 
     let savedOnServer = false
 
-    // 1. Envia para a Nuvem 24h (Supabase) se configurado
+    // 1. Envia para a Nuvem 24h (Supabase) se configurado (upsert garante reenvio seguro)
     const client = getSupabaseClient()
     if (client) {
       try {
-        const { error } = await client.from('relatorios').insert([{
+        const { error } = await client.from('relatorios').upsert([{
           id: newReport.id,
           aisan_nome: newReport.aisanNome,
           polo_base: newReport.poloBase,
@@ -480,9 +624,11 @@ function App() {
           fotos: newReport.fotos,
           status: 'recebido',
           timestamp: typeof newReport.timestamp === 'number' ? newReport.timestamp : (Date.parse(newReport.timestamp) || Date.now())
-        }])
+        }], { onConflict: 'id' })
         if (!error) {
           savedOnServer = true
+        } else {
+          console.warn('Erro retornado pelo Supabase ao enviar relatório:', error.message)
         }
       } catch (supaErr) {
         console.warn('Erro ao salvar no Supabase:', supaErr)
@@ -506,19 +652,12 @@ function App() {
 
     // Marca se o relatório já chegou na Central ou se está aguardando o PC ligar
     newReport.savedOnServer = savedOnServer
+    newReport.fotosLoaded = true
 
-    // Salva nos relatórios locais do AISAN com proteção contra estouro de memória
+    // Salva nos relatórios locais do AISAN usando IndexedDB (preserva todas as fotos sem limite de 5MB) + backup localStorage
     const updatedLocal = [newReport, ...meusRelatorios]
     setMeusRelatorios(updatedLocal)
-    try {
-      localStorage.setItem('aisan_meus_relatorios', JSON.stringify(updatedLocal))
-    } catch (storageErr) {
-      console.warn('Armazenamento local cheio. Salvando versão compacta no histórico:', storageErr)
-      try {
-        const lightweight = updatedLocal.map(r => ({ ...r, fotos: [] }))
-        localStorage.setItem('aisan_meus_relatorios', JSON.stringify(lightweight))
-      } catch (_) {}
-    }
+    await persistReportsEverywhere(updatedLocal, true)
 
     setIsSubmitting(false)
     setSubmitSuccess({
@@ -548,8 +687,9 @@ function App() {
   }
 
   // Gerar PDF Oficial com Fotos Reais e Salvar no OneDrive
-  const handleGerarPDFOficial = async (report, options = { download: true, openTab: true }) => {
+  const handleGerarPDFOficial = async (rawReport, options = { download: true, openTab: true }) => {
     try {
+      const report = await ensureReportPhotos(rawReport)
       const doc = new jsPDF()
 
       // =========================================================================
@@ -760,6 +900,8 @@ function App() {
     }
 
     setAllReports(prev => prev.map(r => r.id === reportId ? updatedReport : r))
+    setMeusRelatorios(prev => prev.map(r => r.id === reportId ? updatedReport : r))
+    await saveReportsToIndexedDB([updatedReport])
     if (selectedReport && selectedReport.id === reportId) {
       setSelectedReport(updatedReport)
     }
@@ -799,7 +941,8 @@ function App() {
     setAllReports(prev => prev.filter(r => r.id !== reportId))
     setMeusRelatorios(prev => prev.filter(r => r.id !== reportId))
 
-    // Limpa do cache local
+    // Limpa do cache local (IndexedDB + localStorage)
+    await deleteReportFromIndexedDB(reportId)
     try {
       const local = localStorage.getItem('aisan_meus_relatorios')
       if (local) {
@@ -1215,16 +1358,29 @@ function App() {
                   <h3 className="report-card-aldeia">📍 Aldeia: {rep.aldeia}</h3>
                   <p className="report-card-desc">{rep.descricao}</p>
 
-                  {rep.fotos?.length > 0 && (
+                  {rep.fotos?.length > 0 ? (
                     <div className="report-card-photos">
                       <small>📷 {rep.fotos.length} foto(s) anexada(s)</small>
                       <div className="thumbnails-mini-row">
                         {rep.fotos.map((f, i) => (
-                          <img key={i} src={f} alt="Miniatura" onClick={() => window.open(f)} />
+                          <img
+                            key={i}
+                            src={f}
+                            alt="Miniatura"
+                            onClick={() => setPreviewPhoto({
+                              src: f,
+                              title: `Foto ${i + 1} • ${rep.aldeia}`,
+                              filename: `${(rep.aisanNome || 'AISAN').replace(/\s+/g, '_')}_${rep.aldeia}_${rep.data}_foto${i + 1}.jpg`
+                            })}
+                          />
                         ))}
                       </div>
                     </div>
-                  )}
+                  ) : !rep.fotosLoaded && isLoadingHistory ? (
+                    <div className="report-card-photos">
+                      <small>⏳ Verificando fotos na Central...</small>
+                    </div>
+                  ) : null}
 
                   <div className="report-status-pill">
                     Status: <strong className={`status-text-${rep.status}`}>
@@ -1534,13 +1690,24 @@ function App() {
 
                       <div className="sesani-card-body">
                         <p><strong>Atividade ({report.tipo}):</strong> {report.descricao}</p>
-                        {report.fotos?.length > 0 && (
+                        {report.fotos?.length > 0 ? (
                           <div className="sesani-photo-thumbs">
                             {report.fotos.map((f, i) => (
-                              <img key={i} src={f} alt="Trabalho" onClick={() => setSelectedReport(report)} />
+                              <img
+                                key={i}
+                                src={f}
+                                alt="Trabalho"
+                                onClick={async () => {
+                                  setSelectedReport(report)
+                                  const full = await ensureReportPhotos(report)
+                                  setSelectedReport(full)
+                                }}
+                              />
                             ))}
                           </div>
-                        )}
+                        ) : !report.fotosLoaded ? (
+                          <small style={{ color: '#64748b', display: 'block', marginTop: '0.4rem' }}>⏳ Carregando fotos...</small>
+                        ) : null}
                       </div>
 
                       <div className="sesani-card-footer">
@@ -1560,7 +1727,11 @@ function App() {
 
                         <button 
                           className="btn-view-details"
-                          onClick={() => setSelectedReport(report)}
+                          onClick={async () => {
+                            setSelectedReport(report)
+                            const full = await ensureReportPhotos(report)
+                            setSelectedReport(full)
+                          }}
                         >
                           👁️ Detalhes
                         </button>
@@ -1610,11 +1781,21 @@ function App() {
                     <div className="modal-gallery-full">
                       {selectedReport.fotos.map((f, idx) => (
                         <div key={idx} className="modal-photo-wrapper">
-                          <img src={f} alt={`Foto ${idx + 1}`} onClick={() => window.open(f)} />
-                          <small>Clique para ampliar</small>
+                          <img
+                            src={f}
+                            alt={`Foto ${idx + 1}`}
+                            onClick={() => setPreviewPhoto({
+                              src: f,
+                              title: `Foto ${idx + 1} • ${selectedReport.aisanNome} (${selectedReport.aldeia})`,
+                              filename: `${(selectedReport.aisanNome || 'AISAN').replace(/\s+/g, '_')}_${selectedReport.aldeia}_${selectedReport.data}_foto${idx + 1}.jpg`
+                            })}
+                          />
+                          <small>Clique para ampliar / baixar</small>
                         </div>
                       ))}
                     </div>
+                  ) : !selectedReport.fotosLoaded ? (
+                    <p>⏳ Carregando fotos da nuvem...</p>
                   ) : (
                     <p>Nenhuma foto anexada neste relatório.</p>
                   )}
@@ -1671,6 +1852,51 @@ function App() {
             </div>
           )}
         </main>
+      )}
+
+      {/* MODAL LIGHTBOX DE FOTO AMPLIADA COM DOWNLOAD */}
+      {previewPhoto && (
+        <div
+          className="modal-overlay"
+          style={{ zIndex: 9999, background: 'rgba(15, 23, 42, 0.9)' }}
+          onClick={() => setPreviewPhoto(null)}
+        >
+          <div
+            className="modal-content"
+            style={{ maxWidth: '92vw', maxHeight: '92vh', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}
+            onClick={e => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '1rem' }}>
+              <strong style={{ fontSize: '0.95rem', color: '#0f172a' }}>{previewPhoto.title || 'Visualização de Foto'}</strong>
+              <button className="btn-close" onClick={() => setPreviewPhoto(null)}>✕</button>
+            </div>
+            <div style={{ flex: 1, overflow: 'auto', textAlign: 'center', background: '#0f172a', borderRadius: '8px', padding: '0.5rem' }}>
+              <img
+                src={previewPhoto.src}
+                alt={previewPhoto.title || 'Foto'}
+                style={{ maxWidth: '100%', maxHeight: '70vh', objectFit: 'contain', borderRadius: '4px' }}
+              />
+            </div>
+            <div style={{ display: 'flex', gap: '0.75rem', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn-huge btn-primary-send"
+                style={{ fontSize: '0.95rem', padding: '0.75rem 1.25rem' }}
+                onClick={() => downloadPhoto(previewPhoto.src, previewPhoto.filename)}
+              >
+                ⬇️ Baixar Foto
+              </button>
+              <button
+                type="button"
+                className="btn-huge btn-secondary-reports"
+                style={{ fontSize: '0.95rem', padding: '0.75rem 1.25rem' }}
+                onClick={() => setPreviewPhoto(null)}
+              >
+                Fechar
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   )
